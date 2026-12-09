@@ -1,76 +1,39 @@
-"""Message text and inline keyboards. Replies stay short; numbers use Indonesian format (Rp35.000)."""
 from __future__ import annotations
 
 from datetime import date
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
-from .parser import date_label
-
-BRAND = {"kfc": "KFC", "mcd": "McD", "xxi": "XXI", "cgv": "CGV", "rinso": "Rinso", "royco": "Royco",
-         "masako": "Masako", "sasa": "Sasa", "netflix": "Netflix", "gofood": "GoFood", "grabfood": "GrabFood"}
+MONTHS_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+DAYS_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 
 
-def rp(n: int) -> str:
-    return "Rp" + f"{int(n):,}".replace(",", ".")
+def rupiah(n: int) -> str:
+    """35000 -> 'Rp35.000'"""
+    sign = "-" if n < 0 else ""
+    return f"{sign}Rp{abs(int(n)):,}".replace(",", ".")
 
 
-def display_desc(desc: str) -> str:
-    return BRAND.get(desc.strip().lower(), desc.strip()) or "Tanpa nama"
+def short_date(d: date, with_year: bool = False) -> str:
+    s = f"{d.day} {MONTHS_ID[d.month - 1]}"
+    return f"{s} {d.year}" if with_year else s
 
 
-def btn(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text, callback_data=data)
+def date_label(d: date, today: date, lang: str = "id") -> str | None:
+    """None kalau hari ini; 'kemarin' / '5 Des' untuk tanggal lain."""
+    delta = (today - d).days
+    if delta == 0:
+        return None
+    if delta == 1:
+        return "yesterday" if lang == "en" else "kemarin"
+    return short_date(d, with_year=d.year != today.year)
 
 
-def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def pct(part: int, total: int) -> int:
+    return round(part * 100 / total) if total else 0
 
 
-def render_batch(batch, rows, today: date, low_conf: float, max_buttons: int):
-    """Return (text, keyboard). Only edit buttons: items not edited are considered correct."""
-    labels = [date_label(date.fromisoformat(r["tx_date"]), today) or "" for r in rows]
-    mixed = len(set(labels)) > 1
-    if batch["source"] == "receipt":
-        d = labels[0] if labels and not mixed else ""
-        merchant = f" {batch['merchant']}" if batch["merchant"] else ""
-        head = f"🧾 Struk{merchant} ({d or 'hari ini'}):"
-    elif not mixed and labels and labels[0]:
-        head = f"✅ Dicatat ({labels[0]}):"
-    else:
-        head = "✅ Dicatat:"
-    lines = [head]
-    for i, r in enumerate(rows, 1):
-        sign = "+" if r["type"] == "income" else ""
-        warn = " ❓" if r["confidence"] < low_conf else ""
-        when = f" · {labels[i - 1]}" if mixed and labels[i - 1] else ""
-        lines.append(f"{i}. {r['description']}: {sign}{rp(r['amount'])} → {r['category']}{warn}{when}")
-    if batch["source"] == "receipt":
-        s = sum(r["amount"] for r in rows)
-        t = batch["receipt_total"]
-        if t is None:
-            lines.append(f"Total {rp(s)}")
-        elif s == t:
-            lines.append(f"Total {rp(s)} · cocok dengan struk ✓")
-        else:
-            lines.append(f"Total item {rp(s)} ≠ struk {rp(t)} ⚠️")
-    keyboard = kb([[btn(f"✏️ Ubah #{i} · {r['description'][:24]}", f"ed:{r['id']}")]
-                   for i, r in enumerate(rows[:max_buttons], 1)])
-    return "\n".join(lines), keyboard
-
-
-def picker_text(tx) -> str:
-    return f"Ubah: {tx['description']} ({rp(tx['amount'])})\nPilih kategori baru:"
-
-
-def picker_keyboard(tx_id: int, batch_id: str, categories) -> InlineKeyboardMarkup:
-    rows, cur = [], []
-    for c in categories:
-        cur.append(btn(c["name"], f"c:{tx_id}:{c['id']}"))
-        if len(cur) == 2:
-            rows.append(cur)
-            cur = []
-    if cur:
-        rows.append(cur)
-    rows.append([btn("➕ Kategori baru", f"nc:{tx_id}"), btn("↩️ Batal", f"bk:{batch_id}")])
-    return kb(rows)
+def range_label(start: date, end: date) -> str:
+    if start == end:
+        return short_date(start)
+    if start.month == end.month:
+        return f"{start.day}–{short_date(end)}"
+    return f"{short_date(start)} – {short_date(end)}"

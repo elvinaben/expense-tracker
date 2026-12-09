@@ -1,240 +1,149 @@
-"""Knowledge base: global seed/admin/promoted entries (user_id=0) + per-user learned corrections.
-
-Lookup priority (see project spec):
-  1. user KB exact           2. user KB: contained word, then matching score (typos, spacing)
-  3. global KB: longest specific keyword (rules.yaml), then matching score
-  4. caller falls back to the LLM (if configured) or 'Other' flagged uncertain
-Matching score >= accept -> confident; suggest..accept -> a flagged suggestion (confidence below the ❓ threshold).
-Seed reloads never overwrite admin / promoted / user rows.
-"""
+"""Knowledge base: pencocokan exact -> compact -> fuzzy -> n-gram (frasa terpanjang). Tanpa LLM."""
 from __future__ import annotations
 
 import csv
-import re
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable
 
-import yaml
+from rapidfuzz import fuzz, process
 
-from .db import now_iso
-from .matching import Index, top_matches
+from .config import OTHER
+from .normalize import normalize_text
+
+KIND_CONF = {"chain": 0.97, "brand": 0.97, "item": 0.95, "generic": 0.90}
+KIND_RANK = {"chain": 3, "brand": 3, "item": 2, "generic": 1}
 
 
-def norm(s: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s.lower())).strip()
+@dataclass(frozen=True)
+class Entry:
+    keyword: str
+    category: str
+    kind: str | None     # chain/brand/item/generic (hanya KB global)
+    source: str          # "user_kb" | "global_kb"
 
 
 @dataclass
-class Hit:
+class CatResult:
     category: str
     confidence: float
-    source: str  # user_kb | global_kb
-    key: str = ""  # the KB keyword that matched
+    source: str                  # "user_kb" | "global_kb" | "fallback"
+    keyword: str | None = None
+    kind: str | None = None
+    layer: str = "miss"
 
 
-def _word_in(key: str, n: str) -> bool:
-    return f" {key} " in f" {n} "
+class KBIndex:
+    def __init__(self, entries: Iterable[Entry] = ()):
+        self.by_key: dict[str, Entry] = {e.keyword: e for e in entries}
+        self.by_compact: dict[str, Entry] = {}
+        for k, e in self.by_key.items():
+            self.by_compact.setdefault(k.replace(" ", ""), e)
+        self._choices = list(self.by_key)
 
+    def __len__(self) -> int:
+        return len(self.by_key)
 
-def _load_rules(path: Path | None) -> tuple[set[str], set[str], list[str]]:
-    if not path or not Path(path).exists():
-        return set(), set(), []
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    clean = lambda xs: [norm(x) for x in (xs or []) if norm(x)]
-    return set(clean(data.get("weak_keywords"))), set(clean(data.get("ingredients"))), clean(data.get("dish_markers"))
+    def exact(self, key: str) -> Entry | None:
+        return self.by_key.get(key)
 
+    def compact(self, key: str) -> Entry | None:
+        return self.by_compact.get(key.replace(" ", ""))
 
-class KnowledgeBase:
-    def __init__(self, conn: sqlite3.Connection, rules_path: Path | None = None,
-                 accept_score: float = 0.85, suggest_score: float = 0.70):
-        self.conn = conn
-        self.rules_path = rules_path
-        self.accept = accept_score
-        self.suggest = suggest_score
-        self._index = Index([])
-        self._global: dict[str, str] = {}
-        self._pairs: list[tuple[str, str]] = []
-        self.weak: set[str] = set()
-        self.ingredients: set[str] = set()
-        self.markers: list[str] = []
-        self.reload()
-
-    # ------------------------------------------------------------ cache
-    def reload(self) -> int:
-        rows = self.conn.execute("SELECT keyword, category FROM kb_entries WHERE user_id=0").fetchall()
-        self._global = {r["keyword"]: r["category"] for r in rows}
-        self._pairs = sorted(self._global.items(), key=lambda kv: len(kv[0]), reverse=True)
-        self._index = Index(self._pairs)
-        self.weak, self.ingredients, self.markers = _load_rules(self.rules_path)
-        return len(self._global)
-
-    def _global_match(self, n: str) -> Hit | None:
-        """Longest keyword wins, except weak (generic) keywords lose to any specific match.
-        A raw ingredient plus a dish marker ('ayam woku', 'mie kangkung') means a cooked dish -> Eating Out."""
-        matches = [(k, c) for k, c in self._pairs if _word_in(k, n)]
-        if not matches:
+    def fuzzy(self, key: str, cutoff: float) -> tuple[Entry, float] | None:
+        if len(key) < 5 or not self._choices:
             return None
-        strong = [m for m in matches if m[0] not in self.weak]
-        key, cat = (strong or matches)[0]
-        if cat == "Groceries" and key in self.ingredients:
-            if any(_word_in(m, n) and not _word_in(m, key) for m in self.markers):
-                return Hit("Eating Out", 0.85, "global_kb", key)
-        return Hit(cat, 0.95, "global_kb", key)
+        r = process.extractOne(key, self._choices, scorer=fuzz.ratio, score_cutoff=cutoff)
+        return (self.by_key[r[0]], r[1]) if r else None
 
-    def _scored_hit(self, index: Index, n: str, source: str) -> Hit | None:
-        top = top_matches(index, n, limit=3, min_score=self.suggest - 1e-9)
-        if not top or top[0].score < self.suggest:
-            return None
-        best = top[0]
-        # two different categories scoring almost the same -> do not pretend to be sure
-        ambiguous = any(t.category != best.category and best.score - t.score < 0.03 for t in top[1:])
-        if best.score >= self.accept and not ambiguous:
-            return Hit(best.category, min(0.9, best.score), source, best.key)
-        return Hit(best.category, min(0.55, best.score * 0.6), source, best.key)  # flagged suggestion
 
-    # ------------------------------------------------------------ seed / admin
-    def load_seed(self, csv_path: Path) -> int:
-        n = 0
-        with open(csv_path, newline="", encoding="utf-8") as f:
-            for row in csv.DictReader(f):
-                k = norm(row["keyword"])
-                if not k:
-                    continue
-                self.conn.execute(
-                    """INSERT INTO kb_entries (keyword, category, kind, source, user_id, count, last_updated)
-                       VALUES (?,?,?,'seed',0,1,?)
-                       ON CONFLICT(keyword, user_id) DO UPDATE SET
-                           category=excluded.category, kind=excluded.kind, last_updated=excluded.last_updated
-                       WHERE kb_entries.source='seed'""",
-                    (k, row["category"], row.get("kind", ""), now_iso()),
-                )
-                n += 1
-        self.conn.commit()
-        self.reload()
-        return n
+def read_seed_csv(path: Path) -> dict[str, tuple[str, str]]:
+    """keyword (ternormalisasi) -> (category, kind)"""
+    out: dict[str, tuple[str, str]] = {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            kw = normalize_text(row["keyword"])
+            if kw:
+                out[kw] = (row["category"].strip(), (row.get("kind") or "").strip())
+    return out
 
-    def add_admin(self, keyword: str, category: str) -> str:
-        k = norm(keyword)
-        self.conn.execute(
-            """INSERT INTO kb_entries (keyword, category, source, user_id, count, needs_review, last_updated)
-               VALUES (?,?,'admin',0,1,0,?)
-               ON CONFLICT(keyword, user_id) DO UPDATE SET category=excluded.category, source='admin',
-                   needs_review=0, last_updated=excluded.last_updated""",
-            (k, category, now_iso()),
-        )
-        self.conn.commit()
-        self.reload()
-        return k
 
-    def export_csv(self, path: Path) -> int:
-        rows = self.conn.execute(
-            "SELECT keyword, category, kind, source FROM kb_entries WHERE user_id=0 ORDER BY category, keyword"
-        ).fetchall()
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["keyword", "category", "kind", "source"])
-            for r in rows:
-                w.writerow([r["keyword"], r["category"], r["kind"], r["source"]])
-        return len(rows)
+# ---------------------------------------------------------------- categorize
 
-    # ------------------------------------------------------------ lookup
-    def lookup(self, user_id: int, desc: str) -> Hit | None:
-        n = norm(desc)
-        if not n:
-            return None
-        row = self.conn.execute(
-            "SELECT category FROM kb_entries WHERE user_id=? AND keyword=?", (user_id, n)
-        ).fetchone()
-        if row:
-            return Hit(row["category"], 0.99, "user_kb")
-        urows = self.conn.execute(
-            "SELECT keyword, category FROM kb_entries WHERE user_id=? ORDER BY length(keyword) DESC", (user_id,)
-        ).fetchall()
-        upairs = [(r["keyword"], r["category"]) for r in urows]
-        for k, cat in upairs:
-            if _word_in(k, n):
-                return Hit(cat, 0.9, "user_kb")
-        hit = self._scored_hit(Index(upairs), n, "user_kb") if upairs else None
-        if hit and hit.confidence >= 0.6:
-            return hit
-        gh = self._global_match(n)
-        sh = self._scored_hit(self._index, n, "global_kb")
-        # A typo in a longer phrase ('ayam gorengg') still contains the short word 'ayam'. When the scored match is
-        # confident and more specific (a longer keyword), it wins over the short contained word.
-        if sh and sh.confidence >= 0.6 and (gh is None or len(sh.key) > len(gh.key)):
-            return sh
-        return gh or hit or sh
+def _conf_for(e: Entry, base: float | None = None) -> float:
+    return base if base is not None else KIND_CONF.get(e.kind or "", 0.9)
 
-    # ------------------------------------------------------------ learning
-    def learn(self, user_id: int, desc: str, category: str, from_category: str | None,
-              promotion_threshold: int) -> bool:
-        """Save an explicit correction. Returns True when it triggered a promotion to the global KB."""
-        k = norm(desc)
-        if not k:
-            return False
-        self.conn.execute(
-            """INSERT INTO kb_entries (keyword, category, source, user_id, count, last_updated)
-               VALUES (?,?,'user',?,1,?)
-               ON CONFLICT(keyword, user_id) DO UPDATE SET
-                   count = CASE WHEN kb_entries.category=excluded.category THEN kb_entries.count+1 ELSE 1 END,
-                   category = excluded.category, last_updated = excluded.last_updated""",
-            (k, category, user_id, now_iso()),
-        )
-        self.conn.execute(
-            "INSERT INTO kb_corrections (user_id, keyword, from_category, to_category, created_at) VALUES (?,?,?,?,?)",
-            (user_id, k, from_category, category, now_iso()),
-        )
-        self.conn.commit()
-        return self._maybe_promote(k, category, promotion_threshold)
 
-    def _maybe_promote(self, keyword: str, category: str, threshold: int) -> bool:
-        # latest correction per user only, so back-and-forth revisions by one user count once
-        n = self.conn.execute(
-            """SELECT COUNT(*) FROM kb_corrections c
-               WHERE c.keyword=? AND c.to_category=?
-                 AND c.id=(SELECT MAX(id) FROM kb_corrections WHERE user_id=c.user_id AND keyword=c.keyword)""",
-            (keyword, category),
-        ).fetchone()[0]
-        if n < threshold:
-            return False
-        cur = self.conn.execute(
-            "SELECT category, source FROM kb_entries WHERE user_id=0 AND keyword=?", (keyword,)
-        ).fetchone()
-        if cur and (cur["source"] == "admin" or cur["category"] == category):
-            return False  # never override an admin decision; nothing to do if already correct
-        self.conn.execute(
-            """INSERT INTO kb_entries (keyword, category, source, user_id, count, needs_review, last_updated)
-               VALUES (?,?,'promoted',0,?,1,?)
-               ON CONFLICT(keyword, user_id) DO UPDATE SET category=excluded.category, source='promoted',
-                   count=excluded.count, needs_review=1, last_updated=excluded.last_updated""",
-            (keyword, category, n, now_iso()),
-        )
-        self.conn.commit()
-        self.reload()
-        return True
+def _ngram_hits(tokens: list[str], idx: KBIndex, fuzzy: bool) -> tuple[int, list[tuple[Entry, float]]]:
+    """Frasa terpanjang yang cocok. -> (n, [(entry, skor)])"""
+    for n in range(min(len(tokens), 4), 0, -1):
+        hits = []
+        for i in range(len(tokens) - n + 1):
+            phrase = " ".join(tokens[i : i + n])
+            e, score = idx.exact(phrase), 1.0
+            if e is None and fuzzy:
+                f = idx.fuzzy(phrase, 92)
+                if f:
+                    e, score = f[0], f[1] / 100
+            if e:
+                hits.append((e, score))
+        if hits:
+            return n, hits
+    return 0, []
 
-    # ------------------------------------------------------------ review / user views
-    def pending_review(self, limit: int = 10):
-        return self.conn.execute(
-            "SELECT * FROM kb_entries WHERE user_id=0 AND needs_review=1 ORDER BY last_updated DESC LIMIT ?", (limit,)
-        ).fetchall()
 
-    def approve(self, entry_id: int) -> None:
-        self.conn.execute("UPDATE kb_entries SET needs_review=0 WHERE id=? AND user_id=0", (entry_id,))
-        self.conn.commit()
+def _pick(hits: list[tuple[Entry, float]]) -> tuple[Entry, float, bool]:
+    """Pilih entry terbaik. -> (entry, skor, konflik_kategori)"""
+    cats = {e.category for e, _ in hits}
+    best = max(hits, key=lambda h: (KIND_RANK.get(h[0].kind or "", 0), h[1]))
+    return best[0], best[1], len(cats) > 1
 
-    def reject(self, entry_id: int) -> None:
-        self.conn.execute("DELETE FROM kb_entries WHERE id=? AND user_id=0 AND source='promoted'", (entry_id,))
-        self.conn.commit()
-        self.reload()
 
-    def user_entries(self, user_id: int, limit: int = 30):
-        return self.conn.execute(
-            "SELECT * FROM kb_entries WHERE user_id=? ORDER BY last_updated DESC LIMIT ?", (user_id, limit)
-        ).fetchall()
+def categorize(key: str, user_idx: KBIndex | None, global_idx: KBIndex) -> CatResult:
+    """Urutan (berhenti di yang pertama cocok):
+    1 user exact -> 2 user fuzzy -> 3 global exact/compact/fuzzy -> 4 frasa terpanjang -> 5 Other (❓)"""
+    if not key:
+        return CatResult(OTHER, 0.0, "fallback")
+    tokens = key.split()
 
-    def delete_user_entry(self, user_id: int, entry_id: int) -> bool:
-        cur = self.conn.execute("DELETE FROM kb_entries WHERE id=? AND user_id=?", (entry_id, user_id))
-        self.conn.commit()
-        return cur.rowcount > 0
+    if user_idx:
+        e = user_idx.exact(key)
+        if e:
+            return CatResult(e.category, 1.0, "user_kb", e.keyword, None, "user_exact")
+        e = user_idx.compact(key)
+        if e and len(key) >= 4:
+            return CatResult(e.category, 0.98, "user_kb", e.keyword, None, "user_compact")
+        f = user_idx.fuzzy(key, 90)
+        if f:
+            return CatResult(f[0].category, round(min(0.95, f[1] / 100), 2), "user_kb", f[0].keyword, None, "user_fuzzy")
+
+    e = global_idx.exact(key)
+    if e:
+        return CatResult(e.category, _conf_for(e), "global_kb", e.keyword, e.kind, "global_exact")
+    e = global_idx.compact(key)
+    if e and len(key) >= 4:
+        return CatResult(e.category, round(_conf_for(e) - 0.02, 2), "global_kb", e.keyword, e.kind, "global_compact")
+    f = global_idx.fuzzy(key, 90)
+    if f:
+        return CatResult(f[0].category, round(min(_conf_for(f[0]), f[1] / 100), 2), "global_kb", f[0].keyword, f[0].kind, "global_fuzzy")
+
+    # 4. frasa terpanjang (user dulu kalau panjangnya sama)
+    un, uh = _ngram_hits(tokens, user_idx, False) if user_idx else (0, [])
+    gn, gh = _ngram_hits(tokens, global_idx, False)
+    if un == 0 and gn == 0:
+        un, uh = _ngram_hits(tokens, user_idx, True) if user_idx else (0, [])
+        gn, gh = _ngram_hits(tokens, global_idx, True)
+    if un == 0 and gn == 0:
+        return CatResult(OTHER, 0.0, "fallback")
+
+    use_user = un >= gn and un > 0
+    n, hits = (un, uh) if use_user else (gn, gh)
+    entry, score, conflict = _pick(hits)
+    conf = (0.85 if n >= 2 else 0.80) - (0.05 if entry.kind == "generic" else 0.0)
+    conf = round(conf * score, 2)
+    if conflict:
+        conf = min(conf, 0.70)    # beberapa kategori bersaing -> tandai ❓
+    return CatResult(
+        entry.category, conf, "user_kb" if use_user else "global_kb",
+        entry.keyword, entry.kind, "ngram",
+    )

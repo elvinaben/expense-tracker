@@ -1,82 +1,62 @@
-# Catat Duit: bot Telegram pencatat pengeluaran
+# Telegram Expense Tracker Bot (MVP)
 
-Bot Telegram yang mencatat pengeluaran dari pesan santai ("kfc 25k, rinso 50.2k") dan foto struk. Jalan 100% lokal di komputermu (long polling, tanpa hosting/webhook).
+Catat pengeluaran lewat chat Telegram: `kfc 25k, rinso 50.2k` -> dicatat, dikategorikan, bisa dikoreksi lewat tombol,
+bot belajar dari koreksi, dan kirim laporan mingguan otomatis. Tanpa LLM (kategorisasi = KB + pencocokan teks).
 
-## Setup (Windows PowerShell)
+## Jalankan di lokal (Windows PowerShell)
 
 ```powershell
-cd C:\Users\IDSP35699\Desktop\expense_tracker
-py -3 -m venv .venv
-.\.venv\Scripts\Activate.ps1        # kalau diblokir: Set-ExecutionPolicy -Scope Process Bypass
+cd expense-bot
+python -m venv .venv
+.venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env              # lalu isi .env
-python -m app.main
+
+pytest                      # semua tes harus hijau
+python -m app.cli           # coba kategorisasi di terminal, tanpa Telegram
+
+copy .env.example .env      # lalu isi TELEGRAM_BOT_TOKEN (dari @BotFather) di .env
+python main.py              # jalankan bot, lalu chat ke botmu di Telegram
 ```
 
-Butuh Python 3.10+. Berhenti dengan Ctrl+C.
+Kalau PowerShell menolak `activate`: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
-### Yang perlu diisi di `.env`
-| Variabel | Dapat dari |
+## Struktur
+
+| File | Isi |
 |---|---|
-| `BOT_TOKEN` | Telegram, chat @BotFather, `/newbot` |
-| `GEMINI_API_KEY` | aistudio.google.com/apikey (free tier). Dipakai untuk membaca foto struk. Kosong = foto struk nonaktif, selebihnya tetap jalan |
-| `ANTHROPIC_API_KEY` | Opsional. Hanya jika `config.yaml` memakai `anthropic` |
-| `ADMIN_IDS` | User ID Telegram-mu (chat @userinfobot). Hanya ID ini yang bisa `/admin_*` |
+| `app/amounts.py` | parser nominal (25k, 50.2k, 1,5jt, rp25.000). Tidak pernah menebak |
+| `app/dates.py`, `app/parser.py` | tanggal (kemarin, senin lalu, 5 des, ...) dan pemecahan multi-item |
+| `app/kb.py`, `app/kbstore.py` | KB: user exact/fuzzy -> global exact/fuzzy -> frasa terpanjang -> Other ❓ |
+| `app/services.py` | logika bisnis: catat, koreksi + belajar, promosi KB (3 user), ringkasan |
+| `app/reports.py` | laporan mingguan (maks 8 baris) + penentu siapa yang jatuh tempo |
+| `app/bot.py` | handler Telegram, tombol, scheduler (cek tiap 5 menit) |
+| `data/kb_seed.csv` | KB global. Edit lalu restart: otomatis disinkronkan |
+| `app/receipt_ocr.py`, `receipt_parser.py`, `receipts.py`, `bot_receipt.py` | foto struk: OCR, parsing, draf + prorate pajak, tombol Telegram |
+| `tests/` | 159 tes, termasuk semua contoh dari spesifikasi dan OCR sungguhan |
 
-## Cara kerja
-1. Pesan diparse (nominal `25k` `50.2k` `1,5jt` `rp25.000`, tanggal `kemarin` `30 nov` `senin lalu`). Nominal ambigu (`bensin 300`) atau hilang: bot bertanya, tidak menebak.
-2. **Kategori tanpa LLM**, berurutan: KB pribadi user, lalu KB global (kata kunci paling spesifik menang, aturan di `kb/rules.yaml`), lalu **matching score**. Matching score (`app/matching.py`) mengukur kemiripan teks dengan kata kunci KB, jadi salah ketik dan spasi ("nasi gorng", "pastagigi", "rinsoo 770g") tetap cocok. Skor >= 0,85 dianggap cocok, 0,70 sampai 0,85 jadi tebakan bertanda ❓, di bawah itu masuk `Other ❓`. Semua ini jalan lokal, sekitar 2 ms per item.
-3. **Foto struk**: Gemini hanya membaca struk (toko, tanggal, item, total). Kategori tiap item tetap dari alur nomor 2, jadi koreksimu berlaku juga untuk struk. Total item dibandingkan dengan total struk.
-4. Balasan berisi daftar item dengan tombol **✏️ Ubah #N** per item. Tidak ada tombol konfirmasi: yang tidak diubah dianggap benar.
-5. Koreksi masuk ke KB pribadi user langsung. Jika 3 user berbeda mengoreksi hal yang sama, entri naik ke KB global dengan status *menunggu review* (`/admin_review`).
+## Aturan penting
+- Tanggal di awal pesan berlaku untuk semua item sesudahnya; di akhir/tengah hanya untuk segmennya.
+- Nominal tidak jelas ("kopi 18", "1.500k") -> bot bertanya, tidak menebak.
+- Item tidak dikenal -> `Other` + ❓. Satu koreksi, dan item itu selalu benar untuk user tersebut.
+- Koreksi naik ke KB global hanya setelah 3 user berbeda, selalu menunggu review admin (`/kbreview`).
 
-### Memilih penyedia AI (`config.yaml`)
-```yaml
-llm:
-  text: none        # none | anthropic | gemini   (kategori untuk item yang tidak cocok di KB)
-  receipt: gemini   # none | anthropic | gemini   (membaca foto struk)
-models:
-  gemini: gemini-3.1-flash-lite
-```
-Nama model Gemini sering berganti. Saat start, bot memeriksa apakah model itu ada untuk key-mu dan menampilkan peringatan beserta daftar model yang tersedia jika tidak.
+## Belum ada (sengaja, di luar MVP)
+/budget, edit nominal (hapus lalu catat ulang), refund/split bill, web dashboard.
 
-**Privasi foto struk:** pada free tier, Google dapat memakai data untuk meningkatkan produknya (cek ketentuan terbaru). Pesan `/start` otomatis memberi tahu user bahwa foto struk diproses oleh Google Gemini. Kalau tidak nyaman, set `llm.receipt: none`.
 
-## Perintah
-User: `/hariini` `/minggu` (7 hari terakhir) `/bulan` `/hapus` `/kategori [tambah|hapus Nama]` `/kamus` `/hapusdata`
-Admin: `/admin_kb kata = Kategori` · `/admin_reload` (muat ulang `kb/kb_seed.csv`) · `/admin_export` (kirim CSV KB global) · `/admin_review`
+## Foto struk (OCR lokal, tanpa API)
 
-Belum ada: laporan mingguan otomatis (scheduler), `/budget`, pengaturan `/laporan`. Tabel `report_settings` sudah disiapkan.
-
-Jika struk gagal dibaca atau kuota Gemini habis, bot memberi tahu dan menyarankan mengetik manual.
-
-## Di mana data tersimpan
-Satu file SQLite: `data/bot.db`. **Backup = salin file itu.**
-
-| Tabel | Isi |
-|---|---|
-| `transactions`, `batches` | catatan pengeluaran dan pengelompokan per pesan/struk |
-| `kb_entries` | KB. `user_id=0` = global (`source`: seed / admin / promoted), selain itu = kamus pribadi (`user`) |
-| `kb_corrections` | riwayat koreksi, dipakai menghitung promosi |
-| `categories`, `users`, `report_settings` | kategori default + buatan user, profil, setting laporan |
-
-## Mengubah KB dan setting
-- **Tambah cepat**: `/admin_kb sedotan = Shopping` di Telegram (langsung aktif, `source=admin`).
-- **Edit massal**: ubah `kb/kb_seed.csv` (atau `kb/build_kb_seed.py` lalu jalankan ulang), kemudian `/admin_reload`. Reload hanya memperbarui baris `seed`; entri `admin`, `promoted`, dan `user` tidak pernah tertimpa.
-- **Lihat entri dari Telegram**: `/admin_export` mengirim `kb_export.csv` berisi seluruh KB global.
-- **Aturan pencocokan**: `kb/rules.yaml` (dibaca ulang oleh `/admin_reload`).
-  - `weak_keywords`: kata umum seperti "langganan", "bayar", "tiket" yang kalah dari kecocokan yang lebih spesifik.
-  - `ingredients` + `dish_markers`: bahan mentah ditambah penanda masakan ("ayam woku", "mie kangkung") menjadi Eating Out.
-- **Salah kategori yang sering muncul?** Tambahkan ke `tests/test_kb_coverage.py` lalu perbaiki KB atau aturannya.
-- **Prompt AI**: edit `prompts/receipt.txt` (dan `prompts/categorize.txt` bila `llm.text` dipakai). Dibaca ulang tiap pemanggilan, tanpa restart.
-- **Penyedia AI, model, ambang matching score, ambang ❓, kategori default, zona waktu**: `config.yaml` (restart bot).
-- **Rahasia**: `.env` (restart bot).
-
-## Tes
 ```powershell
-python -m pytest -q
+.venv\Scripts\python.exe -m pip install -r requirements-ocr.txt     # sekali saja (~100 MB termasuk model OCR)
+.venv\Scripts\python.exe -m app.receipt_cli foto_struk.jpg            # coba tanpa Telegram
 ```
-Tes memakai Telegram dan penyedia AI palsu, jadi tidak butuh token, key, atau internet. Pemanggilan Gemini yang sebenarnya hanya bisa dicoba dengan key aslimu.
 
-## Privasi
-Data keuangan bersifat sensitif. Jangan commit `.env` atau `data/`. Pesan `/start` menjelaskan penggunaan data dan opsi `/hapusdata`. Bot tidak menyimpan kredensial bank dan hanya memberi insight pencatatan, bukan saran keuangan.
+Alur di Telegram: kirim foto struk -> bot membaca item, mengkategorikan (KB yang sama dengan chat teks),
+menulis PPN/PB1/Service/Diskon apa adanya di bagian bawah -> kamu bisa ubah kategori, nominal, hapus item,
+atau ubah baris pajak -> tekan **OK, simpan** -> baru pajak/diskon dibagi proporsional ke tiap item dan dicatat.
+
+- Pajak ditandai "sudah termasuk" otomatis kalau struk menulisnya, atau kalau total struk = jumlah item (mis. struk Indomaret).
+- Baris pajak yang tidak terbaca OCR bisa ditambahkan lewat tombol selisih total.
+- Draf struk disimpan di memori (bukan database) dan hilang kalau bot di-restart sebelum kamu menekan OK. Foto tidak pernah disimpan.
+- Struk panjang: kirim sebagai **File** (bukan Foto) supaya tidak diperkecil Telegram.
+- Bot yang sedang membaca struk (1-3 detik) menunda pesan user lain sebentar. Cukup untuk puluhan user; setelah itu perlu worker terpisah.

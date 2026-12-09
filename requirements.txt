@@ -1,9 +1,6 @@
-aiogram>=3.13,<4
-anthropic>=0.40
-google-genai>=1.0
-rapidfuzz>=3.0
-PyYAML>=6.0
+python-telegram-bot[job-queue]>=22.5
+SQLAlchemy>=2.0
+rapidfuzz>=3.9
 python-dotenv>=1.0
-tzdata>=2024.1
-# dev
+tzdata            # wajib di Windows untuk zona waktu (Asia/Jakarta)
 pytest>=8.0

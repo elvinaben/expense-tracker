@@ -1,0 +1,118 @@
+# Aturan pencocokan KB. Edit lalu jalankan /admin_reload (tanpa restart).
+# Semua kata ditulis huruf kecil tanpa tanda baca.
+
+# Kata umum/transaksional. Kalau ada kecocokan lain yang lebih spesifik, yang spesifik menang
+# walaupun lebih pendek. Contoh: "langganan disney" -> Entertainment (bukan Bills).
+weak_keywords:
+  - langganan
+  - subscription
+  - tagihan
+  - tiket
+  - bayar
+  - beli
+  - biaya
+  - admin
+  - iuran
+  - sewa
+  - pajak
+  - denda
+  - kredit
+  - angsuran
+  - jasa
+  - pembayaran
+  - top up
+  - topup
+  - jual
+  - uang
+  - cair
+  - saldo
+  - transfer
+  - premi
+  - hadiah
+
+# Bahan mentah yang defaultnya Groceries ("ayam", "sayur", "telur").
+# Kalau ada penanda masakan di kalimat yang sama ("ayam woku", "mie kangkung"), jadi Eating Out.
+ingredients:
+  - ayam
+  - daging
+  - daging sapi
+  - sapi
+  - kambing
+  - ikan
+  - udang
+  - cumi
+  - kerang
+  - telur
+  - tahu
+  - tempe
+  - sayur
+  - kangkung
+  - bayam
+  - sawi
+  - kol
+  - terong
+  - buncis
+  - jamur
+  - kentang
+  - tauge
+  - labu
+  - jagung
+  - singkong
+  - lele
+  - nila
+  - gurame
+  - bandeng
+  - tongkol
+  - tuna
+  - salmon
+  - roti
+  - pisang
+  - ubi
+  - oncom
+  - ceker
+  - ati
+  - ampela
+  - kepiting
+  - rajungan
+
+dish_markers:
+  - goreng
+  - bakar
+  - balado
+  - woku
+  - rica
+  - penyet
+  - geprek
+  - kremes
+  - tumis
+  - panggang
+  - kuah
+  - lalapan
+  - asam manis
+  - crispy
+  - katsu
+  - dadar
+  - ceplok
+  - orak arik
+  - mie
+  - nasi
+  - bubur
+  - sop
+  - sup
+  - soto
+  - bihun
+  - kwetiau
+  - lontong
+  - pecel
+  - capcay
+  - seblak
+  - pepes
+  - gulai
+  - rendang
+  - semur
+  - opor
+  - sate
+  - mentai
+  - saus padang
+  - saus tiram
+  - saus mentega

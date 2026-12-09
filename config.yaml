@@ -1,0 +1,45 @@
+# Pengaturan non-rahasia. Rahasia (token, API key) ada di .env.
+# Perubahan di file ini butuh restart bot (kecuali prompts/, yang dibaca ulang tiap pemanggilan).
+
+# Siapa yang dipakai untuk apa. Nilai: none | anthropic | gemini
+#   text    = kategorisasi item yang tidak cocok di KB. "none" = hanya KB + matching score (gratis, offline)
+#   receipt = membaca foto struk (OCR). Perlu key yang sesuai di .env
+llm:
+  text: none
+  receipt: gemini
+
+models:
+  text: claude-haiku-5-5        # dipakai jika llm.text = anthropic
+  vision: claude-sonnet-5-5     # dipakai jika llm.receipt = anthropic
+  gemini: gemini-3.1-flash-lite # dipakai untuk gemini. Cek nama model terbaru di ai.google.dev; bot memberi peringatan saat start bila tidak ditemukan
+
+# Matching score (0-1) antara teks user dan kata kunci KB. Berjalan lokal, tanpa LLM.
+matching:
+  accept_score: 0.85            # >= ini: dianggap cocok
+  suggest_score: 0.70           # antara suggest dan accept: ditebak tapi ditandai ❓
+
+kb:
+  seed_path: kb/kb_seed.csv
+  rules_path: kb/rules.yaml     # aturan pencocokan (kata umum, penanda masakan); dibaca ulang oleh /admin_reload
+  promotion_threshold: 3        # jumlah user berbeda dengan koreksi sama sebelum masuk KB global (menunggu review)
+
+categorization:
+  low_confidence: 0.6           # di bawah ini item ditandai ❓
+
+timezone: Asia/Jakarta
+
+limits:
+  max_item_buttons: 30          # maksimal tombol "Ubah" per pesan (batas Telegram ~100)
+
+categories:
+  - Eating Out
+  - Groceries
+  - Toiletry
+  - Transport
+  - Bills & Utilities
+  - Shopping
+  - Entertainment
+  - Health
+  - Education
+  - Income
+  - Other
